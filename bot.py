@@ -3,20 +3,21 @@ import html
 import logging
 import os
 import sqlite3
-import threading
 import time
 from datetime import datetime, timezone
 
 import requests
-import telebot
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
+CHANNEL_ID = os.environ["CHANNEL_ID"]
+
 PRICE_API_URL = os.getenv(
     "PRICE_API_URL",
     "https://nerkhara.com/api/v1/latest.json"
 )
 POLL_SECONDS = max(60, int(os.getenv("POLL_SECONDS", "600")))
 DB_PATH = os.getenv("DB_PATH", "tracker.db")
+
 SOURCE_URL = "https://nerkhara.com/en/api/"
 
 TRACKED = {
@@ -34,56 +35,38 @@ logging.basicConfig(
 )
 log = logging.getLogger("danabot-tracker")
 
-bot = telebot.TeleBot(BOT_TOKEN, threaded=False)
-http = requests.Session()
-http.headers.update({"User-Agent": "DANABOT-TRACKER/1.0"})
-db_lock = threading.RLock()
+session = requests.Session()
+session.headers.update({
+    "User-Agent": "DANABOT-TRACKER/1.0"
+})
 
 
 def connect_db():
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=30000")
     return conn
 
 
 def init_db():
-    with db_lock, connect_db() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS subscribers (
-                chat_id INTEGER PRIMARY KEY
-            )
-        """)
+    with connect_db() as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS prices (
                 item_id TEXT PRIMARY KEY,
-                price REAL NOT NULL,
-                updated_utc TEXT,
-                saved_at TEXT NOT NULL
+                price REAL NOT NULL
             )
         """)
         conn.commit()
 
 
-def get_subscribers():
-    with db_lock, connect_db() as conn:
-        return [
-            row[0]
-            for row in conn.execute(
-                "SELECT chat_id FROM subscribers"
-            )
-        ]
-
-
 def get_prices():
-    response = http.get(PRICE_API_URL, timeout=20)
+    response = session.get(PRICE_API_URL, timeout=20)
     response.raise_for_status()
 
     payload = response.json()
     items = payload.get("items")
 
     if not isinstance(items, list):
-        raise ValueError("Invalid API response")
+        raise ValueError("Invalid price API response")
 
     result = {}
 
@@ -125,12 +108,10 @@ def fa(value):
 
 def save_and_detect(items):
     changes = []
-    now = datetime.now(timezone.utc).isoformat()
 
-    with db_lock, connect_db() as conn:
+    with connect_db() as conn:
         for item_id, item in items.items():
             current = float(item["price"])
-            updated = str(item.get("updated_utc") or "")
 
             old = conn.execute(
                 "SELECT price FROM prices WHERE item_id = ?",
@@ -138,20 +119,19 @@ def save_and_detect(items):
             ).fetchone()
 
             if old is not None and current != float(old[0]):
-                changes.append(
-                    (item_id, float(old[0]), current, updated)
-                )
+                changes.append((
+                    item_id,
+                    float(old[0]),
+                    current,
+                    str(item.get("updated_utc") or "")
+                ))
 
             conn.execute("""
-                INSERT INTO prices(
-                    item_id, price, updated_utc, saved_at
-                )
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(item_id) DO UPDATE SET
-                    price=excluded.price,
-                    updated_utc=excluded.updated_utc,
-                    saved_at=excluded.saved_at
-            """, (item_id, current, updated, now))
+                INSERT INTO prices(item_id, price)
+                VALUES (?, ?)
+                ON CONFLICT(item_id)
+                DO UPDATE SET price=excluded.price
+            """, (item_id, current))
 
         conn.commit()
 
@@ -176,32 +156,33 @@ def make_message(item_id, old, new, updated):
         f"{arrow} <b>{name}</b>\n"
         f"قیمت جدید: <b>{fa(number(new))} {unit}</b>\n"
         f"قیمت قبلی: {fa(number(old))} {unit}\n"
-        f"{direction}: <b>{fa(number(abs(new-old)))} {unit}</b>\n"
+        f"{direction}: "
+        f"<b>{fa(number(abs(new - old)))} {unit}</b>\n"
         f"زمان داده: {stamp} UTC\n"
         f'منبع: <a href="{SOURCE_URL}">NerkhAra</a>'
     )
 
 
-def send_changes(changes):
-    subscribers = get_subscribers()
+def send_to_channel(message):
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
 
-    for item_id, old, new, updated in changes:
-        message = make_message(
-            item_id, old, new, updated
-        )
+    response = session.post(
+        url,
+        data={
+            "chat_id": CHANNEL_ID,
+            "text": message,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True
+        },
+        timeout=20
+    )
 
-        for chat_id in subscribers:
-            try:
-                bot.send_message(
-                    chat_id,
-                    message,
-                    disable_web_page_preview=True
-                )
-            except Exception:
-                log.exception(
-                    "Could not send message to %s",
-                    chat_id
-                )
+    response.raise_for_status()
+
+    result = response.json()
+
+    if not result.get("ok"):
+        raise RuntimeError("Telegram rejected the message")
 
 
 def tracker_loop():
@@ -210,22 +191,27 @@ def tracker_loop():
             items = get_prices()
             changes = save_and_detect(items)
 
-            if changes:
-                log.info(
-                    "%s price changes detected",
-                    len(changes)
+            for item_id, old, new, updated in changes:
+                message = make_message(
+                    item_id, old, new, updated
                 )
-                send_changes(changes)
-            else:
+                send_to_channel(message)
+                log.info("Notification sent: %s", item_id)
+
+            if not changes:
                 log.info("No price changes")
 
         except Exception:
-            log.exception("Price tracking failed")
+            log.exception("Tracking cycle failed")
 
         time.sleep(POLL_SECONDS)
 
 
 def main():
     init_db()
+    log.info("DANABOT TRACKER started")
+    tracker_loop()
 
-    log.info("DANABOT TRACKER started
+
+if __name__ == "__main__":
+    main()
